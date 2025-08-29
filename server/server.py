@@ -429,26 +429,59 @@ from cryptography.hazmat.primitives.asymmetric import padding
 
 @app.route('/sign_doc', methods=['POST'])
 def sign_doc():
-    data = request.get_json()
+    """
+    SignDoc operation:
+    Input JSON:
+    {
+      "username": "alice",
+      "password": "UserPassword",
+      "document": "Hello DSS"
+    }
+
+    Steps:
+      1. Verify user's identity (password).
+      2. Ensure password has been changed at least once.
+      3. Decrypt user's private key.
+      4. Sign the document with private key (RSA-PSS/SHA256).
+      5. Return Base64 signature (and optionally certificate).
+    """
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({'error': 'JSON body required.'}), 400
+
     username = data.get('username')
     password = data.get('password')
     document = data.get('document')
+
     if not username or not password or not document:
-        return jsonify({'error': 'Username, password, and document are required.'}), 400
+        return jsonify({'error': 'username, password, and document are required'}), 400
 
     with shelve.open(DB_FILE) as db:
         user = db.get(username)
         if not user:
-            return jsonify({'error': 'User not found.'}), 404
+            return jsonify({'error': 'User not found'}), 404
 
-        stored_pw_hash = base64.b64decode(user['pw_hash'])
+        # Enforce password change
+        if not user.get("PasswordChanged", False):
+            return jsonify({'error': 'You must change your password before using this endpoint.'}), 403
+
+        # Check user password
+        try:
+            stored_pw_hash = base64.b64decode(user.get("pw_hash", "").encode())
+        except Exception:
+            return jsonify({'error': 'Corrupted password hash for user.'}), 500
+
         if not bcrypt.checkpw(password.encode(), stored_pw_hash):
-            return jsonify({'error': 'Invalid password.'}), 401
+            return jsonify({'error': 'Invalid password'}), 401
+
+        # Ensure user has a private key and certificate
+        if "private_key" not in user or "certificate" not in user:
+            return jsonify({'error': 'User has no active key pair. Call /create_keys first.'}), 404
 
         # Decrypt private key
         try:
             private_key = serialization.load_pem_private_key(
-                base64.b64decode(user['private_key']),
+                base64.b64decode(user["private_key"].encode()),
                 password=password.encode(),
                 backend=default_backend()
             )
@@ -456,16 +489,26 @@ def sign_doc():
             return jsonify({'error': f'Could not decrypt private key: {str(e)}'}), 500
 
         # Sign the document
-        signature = private_key.sign(
-            document.encode(),
-            padding.PSS(
-                mgf=padding.MGF1(hashes.SHA256()),
-                salt_length=padding.PSS.MAX_LENGTH
-            ),
-            hashes.SHA256()
-        )
-        signature_b64 = base64.b64encode(signature).decode()
-        return jsonify({'signature': signature_b64}), 200
+        try:
+            signature = private_key.sign(
+                document.encode(),
+                padding.PSS(
+                    mgf=padding.MGF1(hashes.SHA256()),
+                    salt_length=padding.PSS.MAX_LENGTH
+                ),
+                hashes.SHA256()
+            )
+            signature_b64 = base64.b64encode(signature).decode()
+        except Exception as e:
+            return jsonify({'error': f'Failed to sign document: {str(e)}'}), 500
+
+        # Return signature (and optionally certificate so client can verify)
+        return jsonify({
+            'username': username,
+            'signature': signature_b64,
+            'certificate': user["certificate"]
+        }), 200
+
 
 @app.route('/delete_keys', methods=['POST'])
 def delete_keys():
