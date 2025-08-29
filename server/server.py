@@ -52,6 +52,19 @@ from datetime import datetime, timezone
 
 @app.route('/register', methods=['POST'])
 def register():
+    """
+    Register employees in the DSS.
+    Input can be:
+      - raw list: [ { "first_name": "Alice", "last_name": "Doe" }, ... ]
+      - or wrapped: { "employees": [ ... ] }
+
+    For each employee:
+      - create username (e.g., jdoe),
+      - generate temporary password,
+      - store bcrypt hash,
+      - set PasswordChanged=False.
+    No keys or certs are generated here.
+    """
     data = request.get_json(silent=True)
     if data is None:
         return jsonify({'error': 'JSON body required.'}), 400
@@ -80,27 +93,23 @@ def register():
 
     def gen_temp_password(length: int = 12) -> str:
         alphabet = string.ascii_letters + string.digits
-        # guarantee at least one of each class
         pw = [
             secrets.choice(string.ascii_lowercase),
             secrets.choice(string.ascii_uppercase),
             secrets.choice(string.digits),
         ]
-        pw += [secrets.choice(alphabet) for _ in range(max(0, length - len(pw)))]
+        pw += [secrets.choice(alphabet) for _ in range(length - len(pw))]
         secrets.SystemRandom().shuffle(pw)
         return ''.join(pw)
 
-    created = []
-    skipped = []
+    created, skipped = [], []
 
     with shelve.open(DB_FILE, writeback=True) as db:
-        # Track already taken usernames across DB + this batch
         taken = set(db.keys())
 
         for idx, emp in enumerate(employees, start=1):
-            # accept multiple key variants
             first = emp.get('first_name') or emp.get('firstname') or emp.get('name')
-            last  = emp.get('last_name')  or emp.get('lastname')  or emp.get('surname') or emp.get('family_name')
+            last  = emp.get('last_name') or emp.get('lastname') or emp.get('surname') or emp.get('family_name')
 
             if not first or not last:
                 skipped.append({'index': idx, 'reason': 'Missing first/last name', 'entry': emp})
@@ -116,43 +125,22 @@ def register():
                 username = f'{base}{i}'
             taken.add(username)
 
-            # generate strong temporary password
-            temp_password = gen_temp_password(12)
+            # temporary password
+            temp_password = gen_temp_password()
 
             # hash password
             pw_hash = bcrypt.hashpw(temp_password.encode(), bcrypt.gensalt())
 
-            # key pair
-            private_key = rsa.generate_private_key(
-                public_exponent=65537,
-                key_size=2048,
-                backend=default_backend()
-            )
-            public_key = private_key.public_key()
-
-            # encrypt private key with the temp password
-            private_bytes = private_key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.BestAvailableEncryption(temp_password.encode())
-            )
-            public_bytes = public_key.public_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PublicFormat.SubjectPublicKeyInfo
-            )
-
-            # persist full user record (no plaintext password stored)
+            # store user record (no keys yet)
             db[username] = {
                 'first_name': first,
                 'last_name': last,
                 'pw_hash': base64.b64encode(pw_hash).decode(),
-                'private_key': base64.b64encode(private_bytes).decode(),
-                'public_key': base64.b64encode(public_bytes).decode(),
-                'PasswordChanged': False,  # CamelCase flag as requested
+                'PasswordChanged': False,
                 'created_at': datetime.now(timezone.utc).isoformat()
+                # no private_key or certificate here
             }
 
-            # return per-user output (temp password is ONLY returned here)
             created.append({
                 'username': username,
                 'first_name': first,
@@ -168,6 +156,7 @@ def register():
         'created': created,
         'skipped': skipped
     }), status
+
 
 @app.route('/change_password', methods=['POST'])
 def change_password():
@@ -260,66 +249,136 @@ def change_password():
     }), 200
 
 
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from datetime import datetime, timedelta
 
+CA_KEY_PATH = "ca/ca.key"
+CA_CERT_PATH = "ca/ca.crt"
 
-@app.route('/get_public_key', methods=['GET'])
-def get_public_key():
+@app.route('/create_keys', methods=['POST'])
+def create_keys():
     """
-    Query params (GET):
-      - username: requester's username
-      - password: requester's password
-      - target_username: the user whose public key is requested
-
-    Example:
-      /get_public_key?username=alice&password=S3cret!&target_username=bob
+    JSON body:
+    {
+      "username": "alice",
+      "password": "UserPassword"
+    }
     """
-    username = request.args.get('username')
-    password = request.args.get('password')
-    target_username = request.args.get('target_username') or request.args.get('target')
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({'error': 'JSON body required.'}), 400
+
+    username = data.get("username")
+    password = data.get("password")
+    if not username or not password:
+        return jsonify({'error': 'username and password required'}), 400
+
+    with shelve.open(DB_FILE, writeback=True) as db:
+        user = db.get(username)
+        if not user:
+            return jsonify({'error': 'User not found'}), 404
+
+        # Enforce password change first
+        if not user.get("PasswordChanged", False):
+            return jsonify({'error': 'You must change your password first'}), 403
+
+        # Check password
+        stored_hash = base64.b64decode(user["pw_hash"].encode())
+        if not bcrypt.checkpw(password.encode(), stored_hash):
+            return jsonify({'error': 'Invalid password'}), 401
+
+        # If keys already exist, do nothing
+        if "certificate" in user and "private_key" in user:
+            return jsonify({"message": "Keys already exist for this user."}), 200
+
+        # 1. Generate RSA key pair
+        private_key = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=2048,
+            backend=default_backend()
+        )
+        public_key = private_key.public_key()
+
+        # 2. Encrypt private key with user password
+        private_bytes = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.BestAvailableEncryption(password.encode())
+        )
+
+        # 3. Build CSR
+        csr = x509.CertificateSigningRequestBuilder().subject_name(x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, username),
+            x509.NameAttribute(NameOID.EMAIL_ADDRESS, f"{username}@example.com")
+        ])).sign(private_key, hashes.SHA256(), default_backend())
+
+        # 4. Sign CSR with local CA
+        with open(CA_KEY_PATH, "rb") as f:
+            ca_key = serialization.load_pem_private_key(f.read(), password=None, backend=default_backend())
+        with open(CA_CERT_PATH, "rb") as f:
+            ca_cert = x509.load_pem_x509_certificate(f.read(), default_backend())
+
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(csr.subject)
+            .issuer_name(ca_cert.subject)
+            .public_key(csr.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.utcnow())
+            .not_valid_after(datetime.utcnow() + timedelta(days=365))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(ca_key, hashes.SHA256(), default_backend())
+        )
+
+        cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode()
+
+        # 5. Store encrypted private key and cert
+        user["private_key"] = base64.b64encode(private_bytes).decode()
+        user["certificate"] = cert_pem
+
+    return jsonify({
+        "message": "Keys created and certificate issued.",
+        "certificate": cert_pem
+    }), 201
+
+
+@app.route('/get_certificate', methods=['GET'])
+def get_certificate():
+    """
+    Query params:
+      - username (requester)
+      - password (requester password)
+      - target_username
+    """
+    username = request.args.get("username")
+    password = request.args.get("password")
+    target_username = request.args.get("target_username")
 
     if not username or not password or not target_username:
-        return jsonify({
-            'error': 'username, password, and target_username are required as query parameters.'
-        }), 400
+        return jsonify({'error': 'username, password, and target_username are required'}), 400
 
     with shelve.open(DB_FILE) as db:
-        # 1) Check requester exists
         requester = db.get(username)
         if not requester:
-            return jsonify({'error': 'User not found.'}), 404
+            return jsonify({'error': 'Requester not found'}), 404
 
-        # 2) Enforce first-time password change
-        if not requester.get('PasswordChanged', False):
-            return jsonify({
-                'error': 'You must change your password before using this endpoint.',
-                'hint': 'Call /change_password with current_password and new_password.'
-            }), 403
-
-        # 3) Verify requester password
-        try:
-            stored_hash = base64.b64decode(requester.get('pw_hash', '').encode())
-        except Exception:
-            return jsonify({'error': 'Corrupted password hash for user.'}), 500
-
+        # Check password
+        stored_hash = base64.b64decode(requester["pw_hash"].encode())
         if not bcrypt.checkpw(password.encode(), stored_hash):
-            return jsonify({'error': 'Invalid password.'}), 401
+            return jsonify({'error': 'Invalid password'}), 401
 
-        # 4) Fetch target user's public key
         target = db.get(target_username)
-        if not target:
-            return jsonify({'error': 'Target user not found.'}), 404
-
-        try:
-            public_key_b64 = target['public_key']
-            public_key_pem = base64.b64decode(public_key_b64).decode()
-        except Exception:
-            return jsonify({'error': 'Failed to load target user public key.'}), 500
+        if not target or "certificate" not in target:
+            return jsonify({'error': 'Target user has no certificate'}), 404
 
         return jsonify({
-            'requester': username,
-            'target_username': target_username,
-            'public_key': public_key_pem
+            "target_username": target_username,
+            "certificate": target["certificate"]
         }), 200
+
+
+
 
         
 @app.route('/login', methods=['POST'])
@@ -410,7 +469,16 @@ def sign_doc():
 
 @app.route('/delete_keys', methods=['POST'])
 def delete_keys():
-    data = request.get_json()
+    """
+    DeleteKeys operation:
+    - Authenticates the user with username + password.
+    - Deletes the encrypted private key and certificate from DSS.
+    - (Optional) Could inform the CA to revoke the certificate.
+    """
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({'error': 'JSON body required.'}), 400
+
     username = data.get('username')
     password = data.get('password')
     if not username or not password:
@@ -421,14 +489,32 @@ def delete_keys():
         if not user:
             return jsonify({'error': 'User not found.'}), 404
 
-        stored_pw_hash = base64.b64decode(user['pw_hash'])
+        # Verify password
+        try:
+            stored_pw_hash = base64.b64decode(user['pw_hash'].encode())
+        except Exception:
+            return jsonify({'error': 'Corrupted password hash for user.'}), 500
+
         if not bcrypt.checkpw(password.encode(), stored_pw_hash):
             return jsonify({'error': 'Invalid password.'}), 401
 
-        # Delete user entry
-        del db[username]
+        # Delete only the key material, keep the account
+        if "private_key" in user:
+            del user["private_key"]
+        if "certificate" in user:
+            del user["certificate"]
 
-    return jsonify({'message': 'Key pair and user data deleted.'}), 200
+        # (Optional) Mark in DB that keys are deleted
+        user["keys_deleted_at"] = datetime.now(timezone.utc).isoformat()
+
+        # (Optional) Inform CA for revocation (not implemented here)
+        # Example: log or call external revocation service
+        # revoke_certificate(user["certificate"])
+
+    return jsonify({
+        "message": "Private key and certificate deleted. User has no active digital identity."
+    }), 200
+
     
 @app.route('/get_csr', methods=['GET'])
 def get_csr():
